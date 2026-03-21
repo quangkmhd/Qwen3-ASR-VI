@@ -1,0 +1,59 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# IDE
+.idea/
+.vscode/
+
+# Virtual environments
+venv/
+env/
+.env
+
+# Project specific
+workspace/
+data/
+unsloth_compiled_cache/
+
+# Audio/Large files
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.joblib
+
+# Logs
+*.log
+*.tfevents.*
+runs/
+
+# Others
+.DS_Store
+.ipynb_checkpoints/
