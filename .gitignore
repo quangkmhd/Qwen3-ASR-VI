@@ -57,3 +57,4 @@ runs/
 # Others
 .DS_Store
 .ipynb_checkpoints/
+qwen3-asr-finetuning-out/

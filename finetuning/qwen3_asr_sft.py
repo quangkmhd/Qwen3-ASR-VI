@@ -20,12 +20,16 @@ import shutil
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+# ── Memory optimization: reduce CUDA fragmentation ──
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+
 import librosa
 import torch
 from datasets import load_dataset
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 from qwen_asr import Qwen3ASRModel
-from transformers import (GenerationConfig, Trainer, TrainerCallback,
-                          TrainingArguments)
+from transformers import (BitsAndBytesConfig, GenerationConfig, Trainer,
+                          TrainerCallback, TrainingArguments)
 
 
 def patch_outer_forward(model):
@@ -143,7 +147,10 @@ class DataCollatorForQwen3ASRFinetuning:
         prefix_lens = prefix_inputs["attention_mask"].sum(dim=1).tolist()
         labels = full_inputs["input_ids"].clone()
         for i, pl in enumerate(prefix_lens):
-            labels[i, :pl] = -100
+            seq_len = full_inputs["input_ids"].shape[1]
+            valid_len = full_inputs["attention_mask"][i].sum().item()
+            pad_len = seq_len - valid_len
+            labels[i, :int(pad_len + pl)] = -100
 
         pad_id = self.processor.tokenizer.pad_token_id
         if pad_id is not None:
@@ -162,6 +169,21 @@ class CastFloatInputsTrainer(Trainer):
                 if torch.is_tensor(v) and v.is_floating_point():
                     inputs[k] = v.to(dtype=model_dtype)
         return inputs
+
+
+class ClearCacheCallback(TrainerCallback):
+    """Free GPU memory before and after evaluation to avoid OOM."""
+
+    def on_evaluate(self, args, state, control, **kwargs):
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return control
+
+    def on_log(self, args, state, control, **kwargs):
+        # Also clear after eval logging finishes
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return control
 
 
 def copy_required_hf_files_for_qwen_asr(src_dir: str, dst_dir: str):
@@ -204,22 +226,32 @@ def parse_args():
     p = argparse.ArgumentParser("Qwen3-ASR Finetuning")
 
     # Paths
-    p.add_argument("--model_path", type=str, default="Qwen/Qwen3-ASR-1.7B")
-    p.add_argument("--train_file", type=str, default="train.jsonl")
-    p.add_argument("--eval_file", type=str, default="")
+    p.add_argument("--model_path", type=str, default="workspace/base_model/Qwen3-ASR-0.6B")
+    p.add_argument("--train_file", type=str, default="data/dolly-audio-1000h-vietnamese/train_100h_random.jsonl")
+    p.add_argument("--eval_file", type=str, default="data/dolly-audio-1000h-vietnamese/val.jsonl")
     p.add_argument("--output_dir", type=str, default="./qwen3-asr-finetuning-out")
 
     # Audio
     p.add_argument("--sr", type=int, default=16000)
 
     # Train hyper-params
-    p.add_argument("--batch_size", type=int, default=32)
+    p.add_argument("--batch_size", type=int, default=2)
+    p.add_argument("--eval_batch_size", type=int, default=1,
+                   help="Per-device eval batch size (lower to save VRAM)")
     p.add_argument("--grad_acc", type=int, default=4)
-    p.add_argument("--lr", type=float, default=2e-5)
+    p.add_argument("--lr", type=float, default=2e-4)  # higher LR for LoRA
     p.add_argument("--epochs", type=float, default=1)
     p.add_argument("--log_steps", type=int, default=10)
-    p.add_argument("--lr_scheduler_type", type=str, default="linear")
+    p.add_argument("--lr_scheduler_type", type=str, default="cosine")
     p.add_argument("--warmup_ratio", type=float, default=0.02)
+    p.add_argument("--max_audio_duration", type=float, default=30.0,
+                   help="Skip audio files longer than this many seconds")
+
+    # LoRA / QLoRA
+    p.add_argument("--lora_r", type=int, default=64, help="LoRA rank")
+    p.add_argument("--lora_alpha", type=int, default=128, help="LoRA alpha")
+    p.add_argument("--lora_dropout", type=float, default=0.05)
+    p.add_argument("--use_qlora", type=int, default=1, help="1=use 4-bit QLoRA, 0=full finetune")
 
     # DataLoader
     p.add_argument("--num_workers", type=int, default=4)
@@ -230,6 +262,8 @@ def parse_args():
     # Save
     p.add_argument("--save_strategy", type=str, default="steps")
     p.add_argument("--save_steps", type=int, default=200)
+    p.add_argument("--eval_steps", type=int, default=0,
+                   help="Eval every N steps (0 = same as save_steps)")
     p.add_argument("--save_total_limit", type=int, default=5)
 
     # Resume
@@ -246,16 +280,63 @@ def main():
         raise ValueError("TRAIN_FILE is required (json/jsonl). Needs fields: audio, text, optional prompt")
 
     use_bf16 = torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8
-    asr_wrapper = Qwen3ASRModel.from_pretrained(
-        args_cli.model_path,
-        dtype=torch.bfloat16 if use_bf16 else torch.float16,
-        device_map=None,
-    )
+    compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+
+    # ── Model loading: QLoRA 4-bit or full precision ──
+    if args_cli.use_qlora == 1:
+        print("[config] Loading model with 4-bit QLoRA quantization...")
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=compute_dtype,
+            bnb_4bit_use_double_quant=True,
+        )
+        asr_wrapper = Qwen3ASRModel.from_pretrained(
+            args_cli.model_path,
+            dtype=compute_dtype,
+            device_map="auto",
+            quantization_config=bnb_config,
+        )
+    else:
+        asr_wrapper = Qwen3ASRModel.from_pretrained(
+            args_cli.model_path,
+            dtype=compute_dtype,
+            device_map=None,
+        )
+
     model = asr_wrapper.model
     processor = asr_wrapper.processor
 
     patch_outer_forward(model)
     model.generation_config = GenerationConfig.from_model_config(model.config)
+
+    # ── Audio encoder is NOT frozen: allow finetuning for Vietnamese ──
+    print("[config] Audio encoder is trainable (unfrozen).")
+
+    # ── Apply LoRA adapters ──
+    if args_cli.use_qlora == 1:
+        # Monkey-patch get/set_input_embeddings for outer model
+        # (Qwen3ASRForConditionalGeneration raises NotImplementedError, but thinker has it)
+        model.__class__.get_input_embeddings = lambda self: self.thinker.get_input_embeddings()
+        model.__class__.set_input_embeddings = lambda self, v: self.thinker.set_input_embeddings(v)
+
+        model = prepare_model_for_kbit_training(
+            model, use_gradient_checkpointing=True
+        )
+        lora_config = LoraConfig(
+            r=args_cli.lora_r,
+            lora_alpha=args_cli.lora_alpha,
+            lora_dropout=args_cli.lora_dropout,
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
+                            "gate_proj", "up_proj", "down_proj"],
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(model, lora_config)
+        model.print_trainable_parameters()
+    else:
+        # Enable gradient checkpointing even without LoRA
+        model.gradient_checkpointing_enable()
 
     raw_ds = load_dataset(
         "json",
@@ -266,17 +347,39 @@ def main():
     )
     ds = raw_ds.map(make_preprocess_fn_prefix_only(processor), num_proc=1)
 
+    # ── Filter out audio longer than max_audio_duration ──
+    max_samples = int(args_cli.max_audio_duration * args_cli.sr)
+    def _is_short_enough(ex):
+        try:
+            dur_samples = librosa.get_duration(filename=ex["audio"]) * args_cli.sr
+            return dur_samples <= max_samples
+        except Exception:
+            return False
+
+    for split in list(ds.keys()):
+        before = len(ds[split])
+        ds[split] = ds[split].filter(_is_short_enough, num_proc=1)
+        after = len(ds[split])
+        if before != after:
+            print(f"[filter] {split}: {before} -> {after} (skipped {before - after} samples > {args_cli.max_audio_duration}s)")
+
     keep = {"prompt", "audio", "target", "prefix_text"}
     for split in ds.keys():
         drop = [c for c in ds[split].column_names if c not in keep]
         if drop:
             ds[split] = ds[split].remove_columns(drop)
 
-    collator = DataCollatorForQwen3ASRFinetuning(processor=processor, sampling_rate=args_cli.sr)
+    collator = DataCollatorForQwen3ASRFinetuning(
+        processor=processor,
+        sampling_rate=args_cli.sr,
+    )
+
+    eval_steps = args_cli.eval_steps if args_cli.eval_steps > 0 else args_cli.save_steps
 
     training_args = TrainingArguments(
         output_dir=args_cli.output_dir,
         per_device_train_batch_size=args_cli.batch_size,
+        per_device_eval_batch_size=args_cli.eval_batch_size,
         gradient_accumulation_steps=args_cli.grad_acc,
         learning_rate=args_cli.lr,
         num_train_epochs=args_cli.epochs,
@@ -292,13 +395,20 @@ def main():
         save_total_limit=args_cli.save_total_limit,
         save_safetensors=True,
         eval_strategy="steps",
-        eval_steps=args_cli.save_steps,
+        eval_steps=eval_steps,
         do_eval=bool(args_cli.eval_file),
+        eval_accumulation_steps=1,           # offload eval predictions to CPU after each step
+        prediction_loss_only=True,           # skip full logit materialization during eval
         bf16=use_bf16,
         fp16=not use_bf16,
         ddp_find_unused_parameters=False,
         remove_unused_columns=False,
-        report_to="none",
+        report_to="tensorboard",
+        logging_dir=os.path.join(args_cli.output_dir, "logs"),
+        gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
+        optim="paged_adamw_8bit" if args_cli.use_qlora == 1 else "adamw_torch",
+        max_grad_norm=1.0,
     )
 
     trainer = CastFloatInputsTrainer(
@@ -308,7 +418,10 @@ def main():
         eval_dataset=ds.get("validation", None),
         data_collator=collator,
         tokenizer=processor.tokenizer,
-        callbacks=[MakeEveryCheckpointInferableCallback(base_model_path=args_cli.model_path)],
+        callbacks=[
+            MakeEveryCheckpointInferableCallback(base_model_path=args_cli.model_path),
+            ClearCacheCallback(),
+        ],
     )
 
     resume_from = (args_cli.resume_from or "").strip()
