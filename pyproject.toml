@@ -52,4 +52,4 @@ packages = { find = { where = ["."] , include = ["qwen_asr*"] } }
 include-package-data = true
 
 [tool.setuptools.package-data]
-qwen_tts = ["py.typed", "**/*.dict"]
+qwen_asr = ["py.typed", "**/*.dict"]

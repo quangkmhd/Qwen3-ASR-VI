@@ -22,4 +22,6 @@ from .inference.qwen3_forced_aligner import Qwen3ForcedAligner
 
 from .inference.utils import parse_asr_output
 
-__all__ = ["__version__"]
+__version__ = "0.0.6"
+
+__all__ = ["__version__", "Qwen3ASRModel", "Qwen3ForcedAligner", "parse_asr_output"]
