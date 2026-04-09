@@ -1,9 +1,8 @@
 # Qwen3-ASR-VI (Vietnamese)
 
-![Version](https://img.shields.io/badge/version-0.0.6-blue.svg)
-![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)
-![License](https://img.shields.io/badge/license-Apache--2.0-green.svg)
-![Transformers](https://img.shields.io/badge/Transformers-4.57.6-orange.svg)
+![Python](https://img.shields.io/badge/Python-3.9+-3776AB?style=flat-square&logo=python&logoColor=white)
+![Transformers](https://img.shields.io/badge/Transformers-v4.37+-FFD21E?style=flat-square&logo=huggingface&logoColor=white)
+![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-yellow.svg?style=flat-square)
 
 A powerful, fine-tuned adaptation of the Qwen3-ASR model specifically optimized for Vietnamese speech recognition and alignment. Built for AI researchers and developers needing high-accuracy transcription, dialect support, and forced alignment for complex Vietnamese audio. Achieves exceptional Word Error Rates (WER) on regional benchmarks and scales easily with vLLM backends.
 
